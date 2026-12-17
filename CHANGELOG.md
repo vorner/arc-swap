@@ -1,3 +1,8 @@
+# Unreleased
+
+* Storing an odd pointer panics for every `RefCnt` type, not only for the tagged
+  ones. An untagged odd pointer could share its debts with a `Weak` (#215).
+
 # 1.9.5
 
 * Fix `load` returning a value stored into a different instance (type confusion)
