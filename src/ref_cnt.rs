@@ -32,9 +32,11 @@ use crate::imports::{Arc, Rc};
 /// could use this trait with unsized types in the first place).
 ///
 /// Two types whose pointers can be equal must manage the same reference count, unless they use
-/// different [`TAG`](#associatedconstant.TAG)s. Types sharing the count (eg. `Arc`, `Option<Arc>`
-/// and `Pin<Arc>`) must use the same tag. If `as_ptr` or `into_ptr` can return NULL, that value
-/// must not own any reference count (NULL debts are shared by all the types).
+/// different [`TAG`](#associatedconstant.TAG)s. Debts are identified by the pointer ORed with the
+/// tag, so this holds for these ORed values too, not only for the pointers themselves. Types
+/// sharing the count (eg. `Arc`, `Option<Arc>` and `Pin<Arc>`) must use the same tag. If `as_ptr`
+/// or `into_ptr` can return NULL, that value must not own any reference count (NULL debts are
+/// shared by all the types).
 ///
 /// Methods in this trait must not panic nor unwind.
 ///
@@ -52,7 +54,8 @@ pub unsafe trait RefCnt: Clone {
     /// `Weak`).
     ///
     /// Non-null pointers of this type must have all the bits up to the highest set bit of `TAG`
-    /// zero. Passing a pointer violating that to an `ArcSwapAny` panics.
+    /// zero. They must be at least 2-aligned even with `TAG = 0`, since the weak pointers use the
+    /// lowest bit as their tag. Passing a pointer violating that to an `ArcSwapAny` panics.
     const TAG: usize = 0;
 
     /// Converts the smart pointer into a raw pointer, without affecting the reference count.
@@ -103,14 +106,17 @@ pub unsafe trait RefCnt: Clone {
     }
 }
 
-/// Panics if the pointer has the bits needed for `T::TAG` occupied.
+/// Panics if the pointer has the bits needed for the tags occupied.
 pub(crate) fn check_tag<T: RefCnt>(val: &T) {
     // All the bits up to the highest set bit of TAG (none for TAG == 0).
     let mask = (!0usize).checked_shr(T::TAG.leading_zeros()).unwrap_or(0);
+    // The lowest bit is the tag of the weak pointers. An untagged odd pointer would share its
+    // debts with a Weak one byte below it.
+    let mask = mask | 1;
     assert_eq!(
         T::as_ptr(val) as usize & mask,
         0,
-        "Pointer not aligned enough for RefCnt::TAG"
+        "Pointer not aligned enough for the RefCnt tags"
     );
 }
 
@@ -334,6 +340,29 @@ mod tests {
     #[should_panic(expected = "Pointer not aligned enough")]
     fn misaligned_tag() {
         ArcSwapAny::<Odd>::new(Odd(Arc::new([0, 0])));
+    }
+
+    #[derive(Clone)]
+    struct OddUntagged(Odd);
+
+    unsafe impl RefCnt for OddUntagged {
+        type Base = [u8; 2];
+        fn into_ptr(me: Self) -> *mut [u8; 2] {
+            RefCnt::into_ptr(me.0)
+        }
+        fn as_ptr(me: &Self) -> *mut [u8; 2] {
+            RefCnt::as_ptr(&me.0)
+        }
+        unsafe fn from_ptr(ptr: *const [u8; 2]) -> Self {
+            OddUntagged(RefCnt::from_ptr(ptr))
+        }
+    }
+
+    /// An odd pointer would share its debts with a `Weak` one byte below it (#215).
+    #[test]
+    #[should_panic(expected = "Pointer not aligned enough")]
+    fn misaligned_untagged() {
+        ArcSwapAny::<OddUntagged>::new(OddUntagged(Odd(Arc::new([0, 0]))));
     }
 
     // Pin is only available since Rust 1.33, but Pin::into_inner is from 1.39.
