@@ -1272,6 +1272,7 @@ mod internal_strategies {
 mod tests {
     use super::*;
 
+    use crate::imports::Box;
     use alloc::vec::Vec;
 
     /// Accessing the value inside ArcSwap with Guards (and checks for the reference
