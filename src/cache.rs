@@ -150,20 +150,52 @@ where
         self.load_no_revalidate()
     }
 
+    /// Returns the cached value without checking the shared storage.
+    ///
+    /// This keeps returning the same snapshot until the next [`load`][Self::load] or
+    /// [`revalidate`][Self::revalidate], even if another thread updates the storage.
     #[inline]
-    fn load_no_revalidate(&self) -> &T {
+    pub fn load_no_revalidate(&self) -> &T {
         &self.cached
     }
 
+    /// Refreshes the cache if the shared pointer differs from the cached pointer.
+    ///
+    /// Returns `true` if the cache performed a reload. Two distinct allocations with equal
+    /// contents count as different pointers. This does not track every store. If a writer
+    /// restores the original pointer between the check and the reload, this can return `true`
+    /// even though the cache ends up holding the original pointer.
+    ///
+    /// Use [`load_no_revalidate`][Self::load_no_revalidate] to read the resulting snapshot
+    /// without a second check.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use arc_swap::{ArcSwap, Cache};
+    ///
+    /// let shared = ArcSwap::from_pointee(42);
+    /// let mut cache = Cache::new(&shared);
+    /// assert!(!cache.revalidate());
+    ///
+    /// shared.store(Arc::new(43));
+    /// assert_eq!(42, **cache.load_no_revalidate());
+    /// assert!(cache.revalidate());
+    /// assert_eq!(43, **cache.load_no_revalidate());
+    /// assert!(!cache.revalidate());
+    /// ```
     #[inline]
-    fn revalidate(&mut self) {
+    pub fn revalidate(&mut self) -> bool {
         let cached_ptr = RefCnt::as_ptr(&self.cached);
-        // Node: Relaxed here is fine. We do not synchronize any data through this, we already have
-        // it synchronized in self.cache. We just want to check if it changed, if it did, the
-        // load_full will be responsible for any synchronization needed.
+        // Relaxed is enough for the comparison. We already synchronized access to the cached
+        // value and load_full handles synchronization if the pointer changed.
         let shared_ptr = self.arc_swap.ptr.load(Ordering::Relaxed);
         if cached_ptr != shared_ptr {
             self.cached = self.arc_swap.load_full();
+            true
+        } else {
+            false
         }
     }
 
@@ -292,6 +324,23 @@ mod tests {
     }
 
     #[test]
+    fn revalidate_compares_pointers() {
+        let original = Arc::new(42);
+        let shared = ArcSwap::from(Arc::clone(&original));
+        let mut cache = Cache::new(&shared);
+
+        shared.store(Arc::clone(&original));
+        assert!(!cache.revalidate());
+
+        let replacement = Arc::new(42);
+        shared.store(Arc::clone(&replacement));
+        assert!(Arc::ptr_eq(&original, cache.load_no_revalidate()));
+        assert!(cache.revalidate());
+        assert!(Arc::ptr_eq(&replacement, cache.load_no_revalidate()));
+        assert!(!cache.revalidate());
+    }
+
+    #[test]
     fn cached_through_arc() {
         let a = Arc::new(ArcSwap::from_pointee(42));
         let mut c = Cache::new(Arc::clone(&a));
@@ -307,7 +356,15 @@ mod tests {
 
         assert_eq!(42, **c.load().as_ref().unwrap());
         a.store(None);
+        assert!(c.revalidate());
+        assert!(c.load_no_revalidate().is_none());
+        assert!(!c.revalidate());
+        a.store(Some(Arc::new(43)));
+        assert!(c.revalidate());
+        assert_eq!(43, **c.load_no_revalidate().as_ref().unwrap());
+        a.store(None);
         assert!(c.load().is_none());
+        assert!(!c.revalidate());
     }
 
     struct Inner {
