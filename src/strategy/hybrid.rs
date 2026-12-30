@@ -43,6 +43,11 @@ impl<T: RefCnt> HybridProtection<T> {
         // SeqCst needed, because of we potentially use it in the "Debt already paid" scenario. And
         // we need to timeline it before the debt gets paid.
         let ptr = storage.load(SeqCst);
+        // RefCnt guarantees that NULL owns no reference count. There's nothing to protect,
+        // and the SeqCst load above is enough to provide the promised synchronization.
+        if ptr.is_null() {
+            return Some(unsafe { Self::new(ptr, None) });
+        }
         // Try to get a debt slot. If not possible, fail.
         let debt = node.new_fast(Debt::encode::<T>(ptr), storage as *const _ as usize)?;
 
@@ -238,5 +243,21 @@ impl<T: RefCnt, Cfg: Config> CaS<T> for HybridStrategy<Cfg> {
                 return old;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ArcSwapOption, Guard};
+    use alloc::sync::Arc;
+
+    #[test]
+    fn null_load_needs_no_debt() {
+        let shared = ArcSwapOption::<usize>::empty();
+        let guard = shared.load();
+        assert!(guard.inner.debt.is_none());
+        shared.store(Some(Arc::new(42)));
+        assert!(Guard::into_inner(guard).is_none());
+        assert_eq!(42, **shared.load().as_ref().unwrap());
     }
 }
