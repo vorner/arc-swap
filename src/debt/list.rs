@@ -109,6 +109,19 @@ impl Node {
         None
     }
 
+    /// Release the node on thread exit.
+    fn release(&self, helping: &HelpingLocal) {
+        if helping.used() {
+            // The next owner starts its generation counter from zero. A writer could still
+            // be preparing a replacement for a generation we published.
+            self.start_cooldown();
+        } else {
+            // No generation to confuse with the next owner's. Fast slots can be reused
+            // independently as they become empty, just as on a long-lived thread.
+            assert_eq!(NODE_USED, self.in_use.swap(NODE_UNUSED, Release));
+        }
+    }
+
     /// Put the current thread node into cooldown
     fn start_cooldown(&self) {
         // Trick: Make sure we have an up to date value of the active_writers in this thread, so we
@@ -244,7 +257,7 @@ impl LocalNode {
                 };
                 let f = f.take().unwrap();
                 f(&tmp_node)
-                // Drop of tmp_node -> sends the node we just used into cooldown.
+                // Dropping tmp_node releases the node we just used.
             })
     }
 
@@ -328,8 +341,7 @@ impl LocalNode {
 impl Drop for LocalNode {
     fn drop(&mut self) {
         if let Some(node) = self.node.get() {
-            // Release - syncing writes/ownership of this Node
-            node.start_cooldown();
+            node.release(&self.helping);
         }
     }
 }
@@ -352,6 +364,7 @@ static THREAD_HEAD: OnceCell<LocalNode> = OnceCell::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imports::Arc;
 
     impl Node {
         fn is_empty(&self) -> bool {
@@ -363,6 +376,44 @@ mod tests {
         fn get_thread() -> &'static Self {
             LocalNode::with(|h| h.node.get().unwrap())
         }
+    }
+
+    // A writer can be visiting each node just as a new reader tries to claim it (#216).
+    // Model that overlap on a private node so parallel tests cannot claim it first.
+    #[test]
+    fn fast_reader_releases_node_even_with_writer() {
+        let node = Node::default();
+        let value = Arc::new(42usize);
+        let ptr = Arc::as_ptr(&value);
+        let debt = node
+            .fast
+            .get_debt(ptr as usize, 1, &FastLocal::default())
+            .unwrap();
+        debt.mark_confirmed();
+        assert!(debt.pay::<Arc<usize>>(ptr));
+        let _writer = node.reserve_writer();
+        node.release(&HelpingLocal::default());
+        node.check_cooldown();
+        assert_eq!(NODE_UNUSED, node.in_use.load(Relaxed));
+    }
+
+    #[test]
+    fn helping_reader_still_needs_cooldown() {
+        let node = Node::default();
+        let local = HelpingLocal::default();
+        let value = Arc::new(42usize);
+        let ptr = Arc::as_ptr(&value);
+        let (gen, _) = node.helping.get_debt(1, &local);
+        let writer = node.reserve_writer();
+        node.helping.confirm(gen, ptr as usize).unwrap();
+        assert!(node.helping_slot().pay::<Arc<usize>>(ptr));
+
+        node.release(&local);
+        node.check_cooldown();
+        assert_eq!(NODE_COOLDOWN, node.in_use.load(Relaxed));
+        drop(writer);
+        node.check_cooldown();
+        assert_eq!(NODE_UNUSED, node.in_use.load(Relaxed));
     }
 
     /// A freshly acquired thread local node is empty.

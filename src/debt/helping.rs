@@ -127,6 +127,15 @@ pub(super) struct Local {
     generation: Cell<usize>,
 }
 
+impl Local {
+    /// Has this thread published a generation on its current node?
+    pub(super) fn used(&self) -> bool {
+        // A wrap also produces zero, but new_helping sends that node into cooldown
+        // immediately and detaches it from the thread.
+        self.generation.get() != 0
+    }
+}
+
 // Make sure the pointers have 2 empty bits. Always.
 #[derive(Default)]
 #[repr(align(4))]
