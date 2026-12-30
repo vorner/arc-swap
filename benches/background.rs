@@ -149,6 +149,13 @@ mod arc_swap_option {
     noise!();
 
     pub fn run_all(c: &mut Criterion) {
+        // The background writers populate A, so keep a separate instance empty throughout.
+        let empty = ArcSwapOption::<usize>::empty();
+        c.bench_function("arc_swap_option_empty/load", |b| b.iter(|| empty.load()));
+        c.bench_function("arc_swap_option_empty/load_full", |b| {
+            b.iter(|| empty.load_full())
+        });
+
         method!(c, read);
         method!(c, write);
         method!(c, lease);
